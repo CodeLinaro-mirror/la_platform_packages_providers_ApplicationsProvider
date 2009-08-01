@@ -120,7 +120,8 @@ public class ApplicationsProvider extends ContentProvider {
         // Maps token from the app name to records in the applications table
         mDb.execSQL("CREATE TABLE applicationsLookup (" +
                 "token TEXT," +
-                "source INTEGER REFERENCES " + APPLICATIONS_TABLE + "(" + _ID + ")" +
+                "source INTEGER REFERENCES " + APPLICATIONS_TABLE + "(" + _ID + ")," +
+                "token_index INTEGER" +
                 ");");
         mDb.execSQL("CREATE INDEX applicationsLookupIndex ON applicationsLookup (" +
                 "token," +
@@ -131,12 +132,12 @@ public class ApplicationsProvider extends ContentProvider {
                 APPLICATIONS_TABLE + " " +
                 "BEGIN " +
                 "DELETE FROM applicationsLookup WHERE source = new." + _ID + ";" +
-                "SELECT _TOKENIZE('applicationsLookup', new." + _ID + ", new." + NAME + ", ' ');" +
+                "SELECT _TOKENIZE('applicationsLookup', new." + _ID + ", new." + NAME + ", ' ', 1);" +
                 "END");
         mDb.execSQL("CREATE TRIGGER applicationsLookup_insert AFTER INSERT ON " + 
                 APPLICATIONS_TABLE + " " +
                 "BEGIN " +
-                "SELECT _TOKENIZE('applicationsLookup', new." + _ID + ", new." + NAME + ", ' ');" +
+                "SELECT _TOKENIZE('applicationsLookup', new." + _ID + ", new." + NAME + ", ' ', 1);" +
                 "END");
         mDb.execSQL("CREATE TRIGGER applicationsLookup_delete DELETE ON " + 
                 APPLICATIONS_TABLE + " " +
@@ -179,38 +180,52 @@ public class ApplicationsProvider extends ContentProvider {
             throw new IllegalArgumentException("Unknown URL " + uri);
         }
 
+        if (!TextUtils.isEmpty(selection)) {
+            throw new IllegalArgumentException("selection not allowed for " + uri);
+        }
+        if (selectionArgs != null && selectionArgs.length != 0) {
+            throw new IllegalArgumentException("selectionArgs not allowed for " + uri);
+        }
+        if (!TextUtils.isEmpty(sortOrder)) {
+            throw new IllegalArgumentException("sortOrder not allowed for " + uri);
+        }
+
         // Get the search text
         String query = null;
         if (uri.getPathSegments().size() > 1) {
             query = uri.getLastPathSegment().toLowerCase();
         }
+        // No zero-query suggestions
         if (TextUtils.isEmpty(query)) {
             return null;
         }
 
         // Build SQL query
         SQLiteQueryBuilder qb = new SQLiteQueryBuilder();
-        qb.setTables(APPLICATIONS_TABLE);
+        qb.setTables("applicationsLookup JOIN " + APPLICATIONS_TABLE + " ON"
+                + " applicationsLookup.source = " + APPLICATIONS_TABLE + "." + _ID);
         qb.setProjectionMap(sSearchSuggestionsProjectionMap);
-        qb.appendWhere(buildApplicationsLookupWhereClause(query));
-        
+        qb.appendWhere(buildTokenFilter(query));
+        // don't return duplicates when there are two matching tokens for an app
+        String groupBy = APPLICATIONS_TABLE + "." + _ID;
+        // order first by whether it a full prefix match, then by name
+        // MIN(token_index) != 0 is true for non-full prefix matches,
+        // and since false (0) < true(1), this expression makes sure
+        // that full prefix matches come first.
+        String order = "MIN(token_index) != 0, " + NAME;
         Cursor cursor = qb.query(mDb, projectionIn, selection, selectionArgs,
-                null, null, sortOrder);
+                groupBy, null, order);
         return cursor;
     }
     
-    // Stolen from ContactsProvider.buildPeopleLookupWhereClause(String)
     @SuppressWarnings("deprecation")
-    private String buildApplicationsLookupWhereClause(String filterParam) {
-        StringBuilder filter = new StringBuilder(
-                APPLICATIONS_TABLE + "." + _ID + 
-                " IN (SELECT source FROM applicationsLookup WHERE token GLOB ");
+    private String buildTokenFilter(String filterParam) {
+        StringBuilder filter = new StringBuilder("token GLOB ");
         // NOTE: Query parameters won't work here since the SQL compiler
         // needs to parse the actual string to know that it can use the
         // index to do a prefix scan.
         DatabaseUtils.appendEscapedSQLString(filter, 
                 DatabaseUtils.getHexCollationKey(filterParam) + "*");
-        filter.append(')');
         return filter.toString();
     }
     
@@ -259,12 +274,19 @@ public class ApplicationsProvider extends ContentProvider {
                 if (TextUtils.isEmpty(title)) {
                     title = info.activityInfo.name;
                 }
-                // Use a resource Uri for the icon.
-                String icon = new Uri.Builder()
-                        .scheme(ContentResolver.SCHEME_ANDROID_RESOURCE)
-                        .authority(info.activityInfo.applicationInfo.packageName)
-                        .encodedPath(String.valueOf(info.activityInfo.getIconResource()))
-                        .toString();
+                
+                String icon;
+                if (info.activityInfo.getIconResource() != 0) {
+                    // Use a resource Uri for the icon.
+                    icon = new Uri.Builder()
+                            .scheme(ContentResolver.SCHEME_ANDROID_RESOURCE)
+                            .authority(info.activityInfo.applicationInfo.packageName)
+                            .encodedPath(String.valueOf(info.activityInfo.getIconResource()))
+                            .toString();
+                } else {
+                    // No icon for app, use default app icon.
+                    icon = String.valueOf(com.android.internal.R.drawable.sym_def_app_icon);
+                }
                 inserter.prepareForInsert();
                 inserter.bind(nameCol, title);
                 inserter.bind(descriptionCol, description);

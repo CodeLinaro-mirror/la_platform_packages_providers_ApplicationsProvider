@@ -38,29 +38,34 @@ import android.text.TextUtils;
 import android.util.Log;
 
 import java.util.HashMap;
+import java.util.LinkedList;
 import java.util.List;
+import java.util.concurrent.Executor;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Fetches the list of applications installed on the phone to provide search suggestions.
  * If the functionality of this provider changes, the documentation at
  * {@link android.provider.Applications} should be updated.
+ *
+ * TODO: this provider should be moved to the Launcher, which contains similar logic to keep an up
+ * to date list of installed applications.  Alternatively, Launcher could be updated to use this 
+ * provider.
  */
-public class ApplicationsProvider extends ContentProvider {
+public class ApplicationsProvider extends ContentProvider implements ThreadFactory {
     
     private static final boolean DBG = false;
     
     private static final String TAG = "ApplicationsProvider";
 
-    private static final UriMatcher sURIMatcher = new UriMatcher(UriMatcher.NO_MATCH);
     private static final int SEARCH_SUGGEST = 0;
-    
-    static {
-        sURIMatcher.addURI(Applications.AUTHORITY, SearchManager.SUGGEST_URI_PATH_QUERY,
-                SEARCH_SUGGEST);
-        sURIMatcher.addURI(Applications.AUTHORITY, SearchManager.SUGGEST_URI_PATH_QUERY + "/*",
-                SEARCH_SUGGEST);
-    };
-    
+    private static final int SHORTCUT_REFRESH = 1;
+    private static final UriMatcher sURIMatcher = buildUriMatcher();
+
     // TODO: Move these to android.provider.Applications?
     public static final String _ID = "_id";
     public static final String NAME = "name";
@@ -75,6 +80,31 @@ public class ApplicationsProvider extends ContentProvider {
             buildSuggestionsProjectionMap();
     
     private SQLiteDatabase mDb;
+    private final AtomicInteger mThreadCount = new AtomicInteger(1);
+    private Executor mExecutor;
+
+    // mQLock protects access to the list of pending updates
+    private final Object mQLock = new Object();
+    private final LinkedList<UpdateRunnable> mPending = new LinkedList<UpdateRunnable>();
+
+    /**
+     * We delay application updates by this many millis to avoid doing more than one update to the
+     * applications list within this window.
+     */
+    private static final long UPDATE_DELAY_MILLIS = 1000L;
+
+    private static UriMatcher buildUriMatcher() {
+        UriMatcher matcher =  new UriMatcher(UriMatcher.NO_MATCH);
+        matcher.addURI(Applications.AUTHORITY, SearchManager.SUGGEST_URI_PATH_QUERY,
+                SEARCH_SUGGEST);
+        matcher.addURI(Applications.AUTHORITY, SearchManager.SUGGEST_URI_PATH_QUERY + "/*",
+                SEARCH_SUGGEST);
+        matcher.addURI(Applications.AUTHORITY, SearchManager.SUGGEST_URI_PATH_SHORTCUT,
+                SHORTCUT_REFRESH);
+        matcher.addURI(Applications.AUTHORITY, SearchManager.SUGGEST_URI_PATH_SHORTCUT + "/*",
+                SHORTCUT_REFRESH);
+        return matcher;
+    }
 
     // Broadcast receiver for updating applications list.
     private BroadcastReceiver mBroadcastReceiver = new BroadcastReceiver() {
@@ -84,23 +114,113 @@ public class ApplicationsProvider extends ContentProvider {
             if (Intent.ACTION_PACKAGE_ADDED.equals(action)
                     || Intent.ACTION_PACKAGE_REMOVED.equals(action)
                     || Intent.ACTION_PACKAGE_CHANGED.equals(action)) {
-                // TODO: Instead of rebuilding the whole list on every change,
-                // just add, remove or update the application that has changed.
-                // Adding and updating seem tricky, since I can't see an easy way to list the
-                // launchable activities in a given package.
-                updateApplicationsList();
+                // do this in a worker thread to avoid ANRs
+                if (DBG) Log.d(TAG, "package update: " + intent);
+                postAppsUpdate();
             }
         }
     };
-    
+
     @Override
     public boolean onCreate() {
         createDatabase();
         registerBroadcastReceiver();
-        updateApplicationsList();
+        mExecutor = new ThreadPoolExecutor(1, 1,
+                5, TimeUnit.SECONDS,
+                new LinkedBlockingQueue<Runnable>(),
+                this);
+        postAppsUpdate();
         return true;
     }
-    
+
+    // ----------
+    // BEGIN ASYC UPDATE CODE
+    // - only one update at a time
+    // - cancel any outstanding updates when a new one comes in so they become no-ops
+    // ----------
+
+    /**
+     * {@inheritDoc}
+     */
+    public Thread newThread(Runnable r) {
+        return new WorkerThread(r, "ApplicationsProvider #" + mThreadCount.getAndIncrement());
+    }
+
+    // a thread that runs with background priority
+    private static class WorkerThread extends Thread {
+
+        private WorkerThread(Runnable runnable, String threadName) {
+            super(runnable, threadName);
+        }
+
+        @Override
+        public void run() {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+            super.run();
+        }
+    }
+
+    /**
+     * Post an update, and add it to the pending queue.  Cancel any other pending operatinos.
+     */
+    private void postAppsUpdate() {
+        final UpdateRunnable r = new UpdateRunnable();
+        synchronized (mQLock) {
+            for (UpdateRunnable updateRunnable : mPending) {
+                updateRunnable.cancel();
+            }
+            mPending.add(r);
+        }
+        mExecutor.execute(r);
+    }
+
+    private void doneRunning(UpdateRunnable runnable) {
+        synchronized (mQLock) {
+            mPending.remove(runnable);
+        }
+    }
+
+    /**
+     * Updates the applications list, unless it was cancelled.  When done, calls back to
+     * {@link ApplicationsProvider#doneRunning} do be removed from pending queue.
+     */
+    class UpdateRunnable implements Runnable {
+
+        private volatile boolean mCancelled = false;
+
+        void cancel() {
+            mCancelled = true;
+        }
+
+        public void run() {
+
+            try {
+                Thread.sleep(UPDATE_DELAY_MILLIS);
+            } catch (InterruptedException e) {
+                // not expected, but meh
+                mCancelled = true;
+            }
+
+            try {
+                if (!mCancelled) {
+                    updateApplicationsList();
+                } else if (DBG) {
+                    Log.d(TAG, "avoided applications update.");
+
+                }
+            } catch (Exception e) {
+                Log.e(TAG, "error updating applications list.", e);
+            } finally {
+                doneRunning(this);
+            }
+        }
+    }
+
+    // ----------
+    // END ASYC UPDATE CODE
+    // ----------
+
+
     /**
      * Creates an in-memory database for storing application info.
      */
@@ -175,10 +295,7 @@ public class ApplicationsProvider extends ContentProvider {
     @Override
     public Cursor query(Uri uri, String[] projectionIn, String selection,
             String[] selectionArgs, String sortOrder) {
-
-        if (sURIMatcher.match(uri) != SEARCH_SUGGEST) {
-            throw new IllegalArgumentException("Unknown URL " + uri);
-        }
+        if (DBG) Log.d(TAG, "query(" + uri + ")");
 
         if (!TextUtils.isEmpty(selection)) {
             throw new IllegalArgumentException("selection not allowed for " + uri);
@@ -190,11 +307,25 @@ public class ApplicationsProvider extends ContentProvider {
             throw new IllegalArgumentException("sortOrder not allowed for " + uri);
         }
 
-        // Get the search text
-        String query = null;
-        if (uri.getPathSegments().size() > 1) {
-            query = uri.getLastPathSegment().toLowerCase();
+        switch (sURIMatcher.match(uri)) {
+            case SEARCH_SUGGEST:
+                String query = null;
+                if (uri.getPathSegments().size() > 1) {
+                    query = uri.getLastPathSegment().toLowerCase();
+                }
+                return getSuggestions(query, projectionIn);
+            case SHORTCUT_REFRESH:
+                String shortcutId = null;
+                if (uri.getPathSegments().size() > 1) {
+                    shortcutId = uri.getLastPathSegment();
+                }
+                return refreshShortcut(shortcutId, projectionIn);
+            default:
+                throw new IllegalArgumentException("Unknown URL " + uri);
         }
+    }
+
+    private Cursor getSuggestions(String query, String[] projectionIn) {
         // No zero-query suggestions
         if (TextUtils.isEmpty(query)) {
             return null;
@@ -213,11 +344,32 @@ public class ApplicationsProvider extends ContentProvider {
         // and since false (0) < true(1), this expression makes sure
         // that full prefix matches come first.
         String order = "MIN(token_index) != 0, " + NAME;
-        Cursor cursor = qb.query(mDb, projectionIn, selection, selectionArgs,
-                groupBy, null, order);
+        Cursor cursor = qb.query(mDb, projectionIn, null, null, groupBy, null, order);
+        if (DBG) Log.d(TAG, "Returning " + cursor.getCount() + " results for " + query);
         return cursor;
     }
-    
+
+    /**
+     * Refreshes the shortcut of an application.
+     *
+     * @param shortcutId Flattened component name of an activity.
+     */
+    private Cursor refreshShortcut(String shortcutId, String[] projectionIn) {
+        ComponentName component = ComponentName.unflattenFromString(shortcutId);
+        if (component == null) {
+            Log.w(TAG, "Bad shortcut id: " + shortcutId);
+            return null;
+        }
+        SQLiteQueryBuilder qb = new SQLiteQueryBuilder();
+        qb.setTables(APPLICATIONS_TABLE);
+        qb.setProjectionMap(sSearchSuggestionsProjectionMap);
+        qb.appendWhere("package = ? AND class = ?");
+        String[] selectionArgs = { component.getPackageName(), component.getClassName() };
+        Cursor cursor = qb.query(mDb, projectionIn, null, selectionArgs, null, null, null);
+        if (DBG) Log.d(TAG, "Returning " + cursor.getCount() + " results for shortcut refresh.");
+        return cursor;
+    }
+
     @SuppressWarnings("deprecation")
     private String buildTokenFilter(String filterParam) {
         StringBuilder filter = new StringBuilder("token GLOB ");
@@ -244,13 +396,20 @@ public class ApplicationsProvider extends ContentProvider {
                 ICON + " AS " + SearchManager.SUGGEST_COLUMN_ICON_1);
         map.put(SearchManager.SUGGEST_COLUMN_ICON_2,
                 "NULL AS " + SearchManager.SUGGEST_COLUMN_ICON_2);
+        map.put(SearchManager.SUGGEST_COLUMN_SHORTCUT_ID,
+                PACKAGE + " || '/' || " + CLASS + " AS "
+                + SearchManager.SUGGEST_COLUMN_SHORTCUT_ID);
         return map;
     }
-    
+
     /**
      * Updates the cached list of installed applications.
      */
     private void updateApplicationsList() {
+        // TODO: Instead of rebuilding the whole list on every change,
+        // just add, remove or update the application that has changed.
+        // Adding and updating seem tricky, since I can't see an easy way to list the
+        // launchable activities in a given package.
         if (DBG) Log.d(TAG, "Updating database...");
         
         DatabaseUtils.InsertHelper inserter = 

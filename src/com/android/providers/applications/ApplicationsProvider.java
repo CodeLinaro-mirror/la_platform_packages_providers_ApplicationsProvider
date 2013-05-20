@@ -440,7 +440,7 @@ public class ApplicationsProvider extends ContentProvider {
         // NOTE: Query parameters won't work here since the SQL compiler
         // needs to parse the actual string to know that it can use the
         // index to do a prefix scan.
-        DatabaseUtils.appendEscapedSQLString(filter,
+        DatabaseUtils.appendEscapedSQLString(filter,"*"+ 
                 DatabaseUtils.getHexCollationKey(filterParam) + "*");
         return filter.toString();
     }
